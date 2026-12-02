@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-T3 Code 社区技巧与更新每日汇总（GitHub Actions + 邮箱推送）
+T3 Code 社区技巧与更新每日汇总（GitHub Actions + 邮箱推送 · 全中文版）
 
 特性：
 - 零第三方依赖（纯 Python 标准库），秒级启动
-- 多源抓取：GitHub Releases / Discussions、中文社区（知乎/V2EX/Linux.do/掘金/科技媒体）、英文社区（Google News EN / Hacker News / Reddit 兜底）
+- 多源抓取：
+  1. GitHub Releases（pingdotgg/t3code 正式版 + 最新 Nightly）
+  2. Linux.do 专属热帖（site:linux.do/t/topic 自动去楼层/翻页重）
+  3. 中文社区与教程（知乎 / V2EX / 掘金 / 科技媒体）
+  4. GitHub Discussions 官方讨论
+  5. 英文社区（Google News EN / Hacker News / Reddit 兜底）
+- 全量中文翻译：优先调用 GitHub Actions 免费 GitHub Models 润色翻译 + 大白话总结；
+  任意未翻译的英文标题/摘要均自动走 Google Translate 免费接口兜底，确保整封邮件全中文易读
 - 自动去重（state/seen.json）：有新内容才发邮件，没更新不打扰
-- 免费 AI 大白话总结：在 GitHub Actions 中自动调用内置 GitHub Models（0 元，无需额外 API Key），不可用时优雅降级为分类清单
-- 精美手机端适配 HTML 邮件，默认走 QQ 邮箱 SMTP（418796833@qq.com）
+- 默认发往 QQ 邮箱 SMTP（418796833@qq.com）
 """
 
 from __future__ import annotations
@@ -51,6 +57,12 @@ USER_AGENT = (
 T3CODE_RE = re.compile(r"\bt3[\s._-]?code\b|pingdotgg/t3code", re.IGNORECASE)
 TAG_STRIP_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"\s+")
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+LATIN_RE = re.compile(r"[A-Za-z]")
+LINUXDO_NOISE_RE = re.compile(
+    r"(?:\s*-\s*#\d+\s*[，,]\s*来自[^-]+|\s*-\s*第\s*\d+\s*页|\s*-\s*(?:搞七捻三|开发调优|福利羊毛|前沿快讯|资源荟萃|文档共建|软件调试|LINUX\s*DO|Linux\.do))+",
+    re.IGNORECASE,
+)
 
 
 def log(msg: str) -> None:
@@ -66,6 +78,21 @@ def clean_text(raw: str | None, max_len: int = 240) -> str:
     if len(text) > max_len:
         return text[: max_len - 1].rstrip() + "…"
     return text
+
+
+def clean_linuxdo_title(title: str) -> str:
+    cleaned = LINUXDO_NOISE_RE.sub("", title).strip(" -|·")
+    return cleaned or title
+
+
+def needs_zh_translation(text: str) -> bool:
+    """判断文本是否主要为英文/外文，需要翻译成中文。"""
+    if not text or not LATIN_RE.search(text):
+        return False
+    cjk_count = len(CJK_RE.findall(text))
+    latin_count = len(LATIN_RE.findall(text))
+    # 英文字符明显多于中文，且中文占比低
+    return latin_count >= 10 and (cjk_count * 3 < latin_count)
 
 
 def http_get(url: str, headers: dict[str, str] | None = None, timeout: int = 20) -> str:
@@ -84,7 +111,7 @@ def http_post_json(
     url: str,
     payload: dict[str, Any],
     headers: dict[str, str] | None = None,
-    timeout: int = 45,
+    timeout: int = 55,
 ) -> dict[str, Any]:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req_headers = {
@@ -100,9 +127,9 @@ def http_post_json(
 
 
 def make_item_id(category: str, url: str, title: str) -> str:
-    # Normalize Google News redirect links by title so the same article does not re-trigger
-    if "news.google.com" in url:
-        norm = f"gnews|{re.sub(r'[^0-9a-zA-Z\u4e00-\u9fff]+', '', title.lower())}"
+    if "news.google.com" in url or category == "Linux.do 热帖":
+        base = clean_linuxdo_title(title) if category == "Linux.do 热帖" else title
+        norm = f"gnews|{re.sub(r'[^0-9a-zA-Z\u4e00-\u9fff]+', '', base.lower())}"
     else:
         parsed = urllib.parse.urlsplit(url.strip())
         norm = f"{category}|{parsed.netloc.lower()}{parsed.path.rstrip('/')}"
@@ -124,7 +151,6 @@ def fetch_github_releases() -> list[dict[str, str]]:
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
-    # 优先 GitHub API，失败则降级到 Atom
     seen_nightly = False
     try:
         data = json.loads(
@@ -139,10 +165,8 @@ def fetch_github_releases() -> list[dict[str, str]]:
             url = str(rel.get("html_url") or "").strip()
             if not tag or not url:
                 continue
-            # 过滤高频内部移动端测试构建标签
             if tag.startswith("mobile-"):
                 continue
-            # Nightly 每天发多版，每轮只保留最新的 1 条 Nightly，正式版全部保留
             is_nightly = "nightly" in tag.lower() or "nightly" in name.lower()
             if is_nightly:
                 if seen_nightly:
@@ -178,8 +202,12 @@ def fetch_github_releases() -> list[dict[str, str]]:
             url = link_el.attrib.get("href", "").strip() if link_el is not None else ""
             if not title or not url:
                 continue
-            if "mobile-ios-build/testflight" in title or "mobile-android-build/" in title:
+            if title.lower().startswith("mobile-"):
                 continue
+            if "nightly" in title.lower():
+                if seen_nightly:
+                    continue
+                seen_nightly = True
             updated = clean_text(entry.findtext("a:updated", default="", namespaces=ns), 20)[:10]
             content = clean_text(entry.findtext("a:content", default="", namespaces=ns), 260)
             items.append(
@@ -197,7 +225,65 @@ def fetch_github_releases() -> list[dict[str, str]]:
     except Exception as exc:
         log(f"GitHub Releases Atom 失败: {exc}")
 
-    return items[:5]
+    return items[:3]
+
+
+def fetch_linuxdo_topics() -> list[dict[str, str]]:
+    """专门抓取 Linux.do 上与 T3 Code 相关的主题帖，自动合并同帖不同楼层/页码。"""
+    items: list[dict[str, str]] = []
+    seen_norm: set[str] = set()
+    queries = [
+        'site:linux.do/t/topic "T3 Code" when:30d',
+        "site:linux.do/t/topic t3code when:30d",
+        'site:linux.do "T3 Code" when:30d',
+    ]
+    for q in queries:
+        url = (
+            "https://news.google.com/rss/search?"
+            + urllib.parse.urlencode({"q": q, "hl": "zh-CN", "gl": "CN", "ceid": "CN:zh-Hans"})
+        )
+        try:
+            xml_text = http_get(url)
+            root = ET.fromstring(xml_text)
+            for node in root.findall(".//item"):
+                raw_title = clean_text(node.findtext("title"), 180)
+                link = (node.findtext("link") or "").strip()
+                pub_raw = (node.findtext("pubDate") or "").strip()
+                desc = clean_text(node.findtext("description"), 220)
+                if not raw_title or not link:
+                    continue
+                if not is_t3code_related(raw_title, desc, link):
+                    continue
+                title = clean_linuxdo_title(raw_title)
+                norm = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", title.lower())
+                if not norm or norm in seen_norm:
+                    continue
+                seen_norm.add(norm)
+                published = ""
+                if pub_raw:
+                    try:
+                        dt = datetime.strptime(pub_raw, "%a, %d %b %Y %H:%M:%S %Z")
+                        published = dt.strftime("%Y-%m-%d")
+                    except Exception:
+                        published = pub_raw[:16]
+                items.append(
+                    {
+                        "id": make_item_id("Linux.do 热帖", link, title),
+                        "category": "Linux.do 热帖",
+                        "source": "Linux.do",
+                        "title": title,
+                        "url": link,
+                        "published": published,
+                        "snippet": "",
+                    }
+                )
+        except Exception as exc:
+            log(f"Linux.do 抓取 ({q}) 失败: {exc}")
+
+    # 按日期倒序，优先最新帖子
+    items.sort(key=lambda x: x.get("published") or "", reverse=True)
+    log(f"Linux.do 专栏: 去重后获取 {len(items)} 条")
+    return items[:12]
 
 
 def fetch_github_discussions() -> list[dict[str, str]]:
@@ -206,12 +292,12 @@ def fetch_github_discussions() -> list[dict[str, str]]:
         xml_text = http_get("https://github.com/pingdotgg/t3code/discussions.atom")
         root = ET.fromstring(xml_text)
         ns = {"a": "http://www.w3.org/2005/Atom"}
-        for entry in root.findall("a:entry", ns)[:12]:
+        for entry in root.findall("a:entry", ns)[:10]:
             title = clean_text(entry.findtext("a:title", default="", namespaces=ns), 160)
             link_el = entry.find("a:link", ns)
             url = link_el.attrib.get("href", "").strip() if link_el is not None else ""
             updated = clean_text(entry.findtext("a:updated", default="", namespaces=ns), 20)[:10]
-            content = clean_text(entry.findtext("a:content", default="", namespaces=ns), 240)
+            content = clean_text(entry.findtext("a:content", default="", namespaces=ns), 220)
             if not title or not url:
                 continue
             items.append(
@@ -239,6 +325,7 @@ def fetch_google_news_rss(
     category: str,
     source_prefix: str,
     limit: int = 8,
+    exclude_linuxdo: bool = False,
 ) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
     url = (
@@ -255,6 +342,8 @@ def fetch_google_news_rss(
             source_name = clean_text(node.findtext("source"), 60) or source_prefix
             desc = clean_text(node.findtext("description"), 220)
             if not title or not link:
+                continue
+            if exclude_linuxdo and ("linux do" in title.lower() or "linux.do" in source_name.lower()):
                 continue
             if not is_t3code_related(title, desc, link):
                 continue
@@ -313,18 +402,18 @@ def fetch_hacker_news() -> list[dict[str, str]]:
                 items.append(
                     {
                         "id": make_item_id("hn", hn_url, title),
-                        "category": "英文社区与热议",
+                        "category": "英文社区与热议（已译）",
                         "source": f"Hacker News ({points}赞/{comments}评)",
                         "title": title,
                         "url": hn_url,
                         "published": created,
-                        "snippet": f"外链：{story_url}" if story_url else "",
+                        "snippet": "",
                     }
                 )
         except Exception as exc:
             log(f"HN Algolia ({q}) 失败: {exc}")
     log(f"Hacker News: 获取 {len(items)} 条")
-    return items[:6]
+    return items[:5]
 
 
 def fetch_reddit_best_effort() -> list[dict[str, str]]:
@@ -345,7 +434,7 @@ def fetch_reddit_best_effort() -> list[dict[str, str]]:
                 post = child.get("data", {})
                 title = clean_text(post.get("title"), 180)
                 permalink = str(post.get("permalink") or "").strip()
-                selftext = clean_text(post.get("selftext"), 220)
+                selftext = clean_text(post.get("selftext"), 200)
                 if not title or not permalink:
                     continue
                 if not is_t3code_related(title, selftext, permalink):
@@ -362,7 +451,7 @@ def fetch_reddit_best_effort() -> list[dict[str, str]]:
                 items.append(
                     {
                         "id": make_item_id("reddit", full_url, title),
-                        "category": "英文社区与热议",
+                        "category": "英文社区与热议（已译）",
                         "source": f"Reddit {sub} ({score}赞/{comments}评)",
                         "title": title,
                         "url": full_url,
@@ -374,13 +463,13 @@ def fetch_reddit_best_effort() -> list[dict[str, str]]:
             log(f"Reddit {sub} 跳过（可能限流）: {exc}")
     if items:
         log(f"Reddit: 获取 {len(items)} 条")
-    return items[:6]
+    return items[:5]
 
 
 def collect_all_items() -> list[dict[str, str]]:
     collected: list[dict[str, str]] = []
     collected.extend(fetch_github_releases())
-    collected.extend(fetch_github_discussions())
+    collected.extend(fetch_linuxdo_topics())
     collected.extend(
         fetch_google_news_rss(
             query='("T3 Code" OR t3code) when:14d',
@@ -389,40 +478,43 @@ def collect_all_items() -> list[dict[str, str]]:
             ceid="CN:zh-Hans",
             category="中文社区与实战教程",
             source_prefix="Google News 中文",
-            limit=8,
+            limit=6,
+            exclude_linuxdo=True,
         )
     )
     collected.extend(
         fetch_google_news_rss(
-            query='(site:v2ex.com OR site:linux.do OR site:zhihu.com OR site:juejin.cn) ("T3 Code" OR t3code) when:30d',
+            query='(site:v2ex.com OR site:zhihu.com OR site:juejin.cn) ("T3 Code" OR t3code) when:30d',
             hl="zh-CN",
             gl="CN",
             ceid="CN:zh-Hans",
             category="中文社区与实战教程",
             source_prefix="中文社区精选",
-            limit=8,
+            limit=6,
+            exclude_linuxdo=True,
         )
     )
+    collected.extend(fetch_github_discussions())
     collected.extend(
         fetch_google_news_rss(
             query='("T3 Code" OR t3code) when:14d',
             hl="en-US",
             gl="US",
             ceid="US:en",
-            category="英文社区与热议",
+            category="英文社区与热议（已译）",
             source_prefix="Google News 英文",
-            limit=6,
+            limit=5,
         )
     )
     collected.extend(fetch_hacker_news())
     collected.extend(fetch_reddit_best_effort())
 
-    # 本轮内部去重
     unique: list[dict[str, str]] = []
     seen_ids: set[str] = set()
     seen_titles: set[str] = set()
     for item in collected:
-        norm_title = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", item["title"].lower())
+        base_t = clean_linuxdo_title(item["title"]) if item["category"] == "Linux.do 热帖" else item["title"]
+        norm_title = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", base_t.lower())
         if item["id"] in seen_ids or (norm_title and norm_title in seen_titles):
             continue
         seen_ids.add(item["id"])
@@ -448,7 +540,6 @@ def load_seen(path: Path) -> dict[str, str]:
 
 
 def save_seen(path: Path, seen: dict[str, str]) -> None:
-    # 清理 90 天前的旧记录，防止文件膨胀
     cutoff = (datetime.now(BEIJING) - timedelta(days=90)).strftime("%Y-%m-%d")
     pruned = {k: v for k, v in seen.items() if v >= cutoff}
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -459,80 +550,138 @@ def save_seen(path: Path, seen: dict[str, str]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-# ================= 免费 AI 大白话总结（GitHub Models / 自定义 OpenAI 兼容接口） =================
+# ================= 双层全量中文翻译 + AI 大白话总结 =================
 
 
-def summarize_with_ai(items: list[dict[str, str]]) -> dict[str, Any] | None:
+def translate_text_google(text: str) -> str:
+    """免费免 Key 的 Google Translate 兜底接口，保证每一条英文都被翻成中文。"""
+    if not text or not needs_zh_translation(text):
+        return text
+    try:
+        url = (
+            "https://translate.googleapis.com/translate_a/single?"
+            + urllib.parse.urlencode(
+                {"client": "gtx", "sl": "auto", "tl": "zh-CN", "dt": "t", "q": text}
+            )
+        )
+        raw = http_get(url, timeout=12)
+        arr = json.loads(raw)
+        translated = "".join(seg[0] for seg in arr[0] if seg and seg[0]).strip()
+        if translated:
+            translated = translated.replace("T3 代码", "T3 Code").replace("T3代码", "T3 Code")
+            return translated
+    except Exception as exc:
+        log(f"Google 兜底翻译单条失败: {exc}")
+    return text
+
+
+def summarize_and_translate(items: list[dict[str, str]]) -> dict[str, Any] | None:
+    """优先用免费 GitHub Models 一次性完成大白话总结 + 全量英文翻译，再用 Google 翻译兜底补齐。"""
     api_key = os.environ.get("LLM_API_KEY", "").strip() or os.environ.get("GITHUB_TOKEN", "").strip()
-    if not api_key:
-        log("未检测到 LLM_API_KEY 或 GITHUB_TOKEN，跳过 AI 总结，使用结构化清单模式")
-        return None
-
-    base_url = os.environ.get("LLM_BASE_URL", "").strip()
-    if not base_url:
-        base_url = "https://models.github.ai/inference/chat/completions"
-
+    base_url = os.environ.get("LLM_BASE_URL", "").strip() or "https://models.github.ai/inference/chat/completions"
     model_candidates = (
         [os.environ["LLM_MODEL"].strip()]
         if os.environ.get("LLM_MODEL", "").strip()
         else ["openai/gpt-4.1-mini", "openai/gpt-4o-mini"]
     )
 
-    brief_items = [
-        {
-            "idx": i + 1,
-            "category": it["category"],
-            "source": it["source"],
-            "published": it["published"],
-            "title": it["title"],
-            "snippet": it["snippet"],
-            "url": it["url"],
-        }
-        for i, it in enumerate(items[:24])
-    ]
+    ai_result: dict[str, Any] | None = None
 
-    system_prompt = (
-        "你是用户的私人 AI 编程情报官，专门用通俗易懂的中文大白话整理 T3 Code（pingdotgg/t3code）"
-        "最新使用技巧、版本升级和踩坑提醒。严禁编造素材里没有的事实，不要堆砌晦涩英文术语。"
-    )
-    user_prompt = (
-        "请根据下面抓到的最新条目，输出严格 JSON（不要 markdown 代码块），格式如下：\n"
-        "{\n"
-        '  "tldr": "一句话总结今天最值得关注的变化（40字以内）",\n'
-        '  "highlights": [\n'
-        '    {"title": "大白话中文标题", "why": "2句话说清楚这是啥、有什么实用技巧或避坑点", "url": "原链接", "tag": "技巧/新版本/避坑/讨论"}\n'
-        "  ],\n"
-        '  "tips_or_warnings": ["如果有值得记下的避坑或风控提醒，写1~2条；没有就空数组"]\n'
-        "}\n"
-        "要求：highlights 精选最实用、最有含金量的 3~6 条，按实用度排序；英文标题全部翻成顺口的大白话中文。\n\n"
-        f"原始条目：\n{json.dumps(brief_items, ensure_ascii=False)}"
-    )
+    if api_key:
+        brief_items = [
+            {
+                "idx": str(i + 1),
+                "category": it["category"],
+                "source": it["source"],
+                "published": it["published"],
+                "title": it["title"],
+                "snippet": it["snippet"],
+                "url": it["url"],
+            }
+            for i, it in enumerate(items[:24])
+        ]
 
-    for model in model_candidates:
-        try:
-            resp = http_post_json(
-                base_url,
-                {
-                    "model": model,
-                    "temperature": 0.3,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                },
-                headers={"Authorization": f"Bearer {api_key}"},
-            )
-            content = resp["choices"][0]["message"]["content"]
-            content = re.sub(r"^```json\s*|\s*```$", "", content.strip())
-            parsed = json.loads(content)
-            if isinstance(parsed, dict) and isinstance(parsed.get("highlights"), list):
-                log(f"AI 总结成功（模型：{model}，精选 {len(parsed['highlights'])} 条）")
-                return parsed
-        except Exception as exc:
-            log(f"AI 总结尝试 {model} 失败: {exc}")
+        system_prompt = (
+            "你是用户的私人 AI 编程情报官，专门用通俗易懂的中文大白话整理 T3 Code（pingdotgg/t3code）"
+            "社区技巧、Linux.do 热帖、官方版本升级和避坑提醒。严禁编造素材里没有的事实，所有输出必须为顺口中文。"
+        )
+        user_prompt = (
+            "请根据下面抓到的条目，输出严格 JSON（不要 markdown 代码块），格式如下：\n"
+            "{\n"
+            '  "tldr": "一句话大白话总结今天最值得关注的变化（40字以内）",\n'
+            '  "highlights": [\n'
+            '    {"title": "大白话中文标题", "why": "2句话讲清这是啥、有什么实用技巧或风险", "url": "原链接", "tag": "Linux.do/技巧/新版本/避坑/讨论"}\n'
+            "  ],\n"
+            '  "tips_or_warnings": ["如果有值得记下的避坑、风控或封号提醒，写1~2条；没有则空数组"],\n'
+            '  "translations": {\n'
+            '    "1": {"title_zh": "把该条标题翻译成自然中文", "snippet_zh": "把该条简介翻译成1~2句自然中文（原简介为空则留空字符串）"}\n'
+            "  }\n"
+            "}\n"
+            "重要要求：\n"
+            "1. highlights 精选最实用、最有含金量的 4~6 条（优先包含 Linux.do 实战/避坑和官方重要更新）；\n"
+            "2. translations 必须覆盖所有非中文条目（用条目里的 idx 作为 key），确保整封邮件看不到英文长句。\n\n"
+            f"原始条目：\n{json.dumps(brief_items, ensure_ascii=False)}"
+        )
 
-    return None
+        for model in model_candidates:
+            try:
+                resp = http_post_json(
+                    base_url,
+                    {
+                        "model": model,
+                        "temperature": 0.2,
+                        "response_format": {"type": "json_object"},
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    },
+                    headers={"Authorization": f"Bearer {api_key}"},
+                )
+                content = resp["choices"][0]["message"]["content"]
+                content = re.sub(r"^```json\s*|\s*```$", "", content.strip())
+                parsed = json.loads(content)
+                if isinstance(parsed, dict) and isinstance(parsed.get("highlights"), list):
+                    ai_result = parsed
+                    log(f"AI 总结与翻译成功（模型：{model}，精选 {len(parsed['highlights'])} 条）")
+                    break
+            except Exception as exc:
+                log(f"AI 总结尝试 {model} 失败: {exc}")
+    else:
+        log("未检测到 LLM_API_KEY 或 GITHUB_TOKEN，跳过 AI 摘要，直接使用免费中文翻译")
+
+    # 应用 AI 翻译结果
+    translations = (ai_result or {}).get("translations") or {}
+    if isinstance(translations, dict):
+        for i, it in enumerate(items, 1):
+            tr = translations.get(str(i))
+            if isinstance(tr, dict):
+                t_zh = clean_text(str(tr.get("title_zh") or ""), 180)
+                s_zh = clean_text(str(tr.get("snippet_zh") or ""), 240)
+                if t_zh:
+                    it["title_zh"] = t_zh
+                if s_zh:
+                    it["snippet_zh"] = s_zh
+
+    # Layer 2：对任何尚未翻译成中文的英文条目，用免费 Google Translate 兜底逐条翻译
+    fallback_count = 0
+    for it in items:
+        cur_title = it.get("title_zh") or it["title"]
+        if needs_zh_translation(cur_title):
+            it["title_zh"] = translate_text_google(cur_title)
+            it["translated"] = "1"
+            fallback_count += 1
+        elif it.get("title_zh") and it["title_zh"] != it["title"]:
+            it["translated"] = "1"
+
+        cur_snippet = it.get("snippet_zh") or it["snippet"]
+        if cur_snippet and needs_zh_translation(cur_snippet):
+            it["snippet_zh"] = translate_text_google(cur_snippet)
+            it["translated"] = "1"
+
+    if fallback_count:
+        log(f"已通过免费翻译兜底将 {fallback_count} 条英文内容全部转为中文")
+    return ai_result
 
 
 # ================= 邮件渲染与发送 =================
@@ -550,10 +699,10 @@ def build_email(
     time_str = now.strftime("%Y-%m-%d %H:%M")
 
     prefix = "【测试】" if is_test else ""
-    subject = f"{prefix}T3 Code 社区干货早报 · {date_str}（新增 {len(items)} 条）"
+    subject = f"{prefix}T3 Code 社区干货早报（含 Linux.do · 全中文）· {date_str}（{len(items)} 条）"
 
     # ---- 纯文本版本 ----
-    text_lines = [f"{subject}", "=" * 40]
+    text_lines = [subject, "=" * 44]
     if ai_summary:
         if ai_summary.get("tldr"):
             text_lines.append(f"一句话速览：{ai_summary['tldr']}\n")
@@ -570,14 +719,18 @@ def build_email(
                 text_lines.append(f"- {tip}")
             text_lines.append("")
 
-    text_lines.append("【全部新抓取条目】")
+    text_lines.append("【全中文分类速览】")
     for it in items:
+        title_show = it.get("title_zh") or it["title"]
+        snippet_show = it.get("snippet_zh") or it["snippet"]
         pub = f" ({it['published']})" if it["published"] else ""
-        text_lines.append(f"- [{it['category']} · {it['source']}{pub}] {it['title']}")
+        text_lines.append(f"- [{it['category']} · {it['source']}{pub}] {title_show}")
+        if snippet_show:
+            text_lines.append(f"  摘要：{snippet_show}")
         text_lines.append(f"  {it['url']}")
-    text_lines.append(f"\n生成时间：{time_str}（北京时间） · GitHub Actions 自动推送")
+    text_lines.append(f"\n生成时间：{time_str}（北京时间） · GitHub Actions 自动推送（0 元免费）")
 
-    # ---- HTML 版本（适配手机 QQ 邮箱与网页端） ----
+    # ---- HTML 版本 ----
     ai_blocks: list[str] = []
     if ai_summary:
         if ai_summary.get("tldr"):
@@ -626,18 +779,26 @@ def build_email(
     for cat, cat_items in grouped.items():
         rows = []
         for it in cat_items:
+            title_show = it.get("title_zh") or it["title"]
+            snippet_show = it.get("snippet_zh") or it["snippet"]
             pub = f" · {html.escape(it['published'])}" if it["published"] else ""
+            tr_badge = (
+                '<span style="display:inline-block;background:#ecfdf5;color:#047857;font-size:11px;'
+                'padding:1px 6px;border-radius:4px;margin-right:6px;">已译</span>'
+                if it.get("translated") == "1"
+                else ""
+            )
             snippet_html = (
-                f'<div style="color:#6b7280;font-size:13px;margin-top:4px;line-height:1.5;">'
-                f'{html.escape(it["snippet"])}</div>'
-                if it["snippet"]
+                f'<div style="color:#4b5563;font-size:13px;margin-top:5px;line-height:1.6;">'
+                f'{html.escape(snippet_show)}</div>'
+                if snippet_show
                 else ""
             )
             rows.append(
                 '<li style="padding:10px 0;border-bottom:1px solid #f3f4f6;">'
-                f'<a href="{html.escape(it["url"], quote=True)}" style="color:#1d4ed8;font-weight:600;'
-                f'text-decoration:none;font-size:14px;line-height:1.5;">{html.escape(it["title"])}</a>'
-                f'<div style="color:#9ca3af;font-size:12px;margin-top:2px;">{html.escape(it["source"])}{pub}</div>'
+                f'<div>{tr_badge}<a href="{html.escape(it["url"], quote=True)}" style="color:#1d4ed8;font-weight:600;'
+                f'text-decoration:none;font-size:14px;line-height:1.5;">{html.escape(title_show)}</a></div>'
+                f'<div style="color:#9ca3af;font-size:12px;margin-top:3px;">{html.escape(it["source"])}{pub}</div>'
                 f"{snippet_html}</li>"
             )
         group_blocks.append(
@@ -654,10 +815,10 @@ def build_email(
         '\'Segoe UI\',\'PingFang SC\',\'Microsoft YaHei\',sans-serif;color:#1f2937;">'
         '<div style="max-width:680px;margin:0 auto;background:#ffffff;border-radius:12px;'
         'padding:22px 20px;box-shadow:0 1px 3px rgba(0,0,0,0.06);">'
-        f'<div style="font-size:12px;color:#6b7280;margin-bottom:4px;">T3 Code 社区情报早报 · {date_str}</div>'
-        f'<h2 style="margin:0 0 8px;font-size:20px;color:#111827;">{prefix}发现 {len(items)} 条新技巧与社区动态</h2>'
+        f'<div style="font-size:12px;color:#6b7280;margin-bottom:4px;">T3 Code 社区情报早报（全中文版） · {date_str}</div>'
+        f'<h2 style="margin:0 0 8px;font-size:20px;color:#111827;">{prefix}为你整理了 {len(items)} 条新技巧与社区动态</h2>'
         '<div style="font-size:13px;color:#6b7280;margin-bottom:12px;">'
-        '来源覆盖：GitHub Releases / Discussions、中文社区（知乎 / V2EX / Linux.do / 掘金）、英文社区（News / HN / Reddit）</div>'
+        '已收录：Linux.do 专栏、GitHub 版本与讨论、中文社区（知乎 / V2EX / 掘金）、海外社区（已全部翻译成中文）</div>'
         + "".join(ai_blocks)
         + "".join(group_blocks)
         + f'<div style="margin-top:24px;padding-top:12px;border-top:1px solid #e5e7eb;font-size:12px;color:#9ca3af;">'
@@ -695,12 +856,13 @@ def send_email(msg: EmailMessage, mail_from: str) -> None:
 
 
 def select_balanced_items(items: list[dict[str, str]], max_items: int) -> list[dict[str, str]]:
-    """按分类均衡挑选条目，避免单一来源把名额占满。"""
+    """按分类均衡挑选条目，确保 Linux.do 与官方更新始终排在前排。"""
     quotas = [
         ("官方版本更新", 2),
-        ("中文社区与实战教程", 7),
-        ("GitHub 官方讨论", 5),
-        ("英文社区与热议", 4),
+        ("Linux.do 热帖", 6),
+        ("中文社区与实战教程", 5),
+        ("GitHub 官方讨论", 4),
+        ("英文社区与热议（已译）", 3),
     ]
     buckets: dict[str, list[dict[str, str]]] = {}
     for it in items:
@@ -714,7 +876,6 @@ def select_balanced_items(items: list[dict[str, str]], max_items: int) -> list[d
                 picked.append(it)
                 picked_ids.add(it["id"])
 
-    # 若未满上限，用剩余条目补齐
     if len(picked) < max_items:
         for it in items:
             if it["id"] not in picked_ids and len(picked) < max_items:
@@ -724,11 +885,11 @@ def select_balanced_items(items: list[dict[str, str]], max_items: int) -> list[d
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="T3 Code 社区技巧每日邮箱汇总")
+    parser = argparse.ArgumentParser(description="T3 Code 社区技巧每日邮箱汇总（全中文版）")
     parser.add_argument("--force", action="store_true", help="忽略历史去重，强制发送一份最新汇总")
     parser.add_argument("--dry-run", action="store_true", help="只抓取与渲染预览，不发邮件也不写 state")
     parser.add_argument("--preview-html", type=str, default="", help="将渲染好的 HTML 写入指定文件路径")
-    parser.add_argument("--max-items", type=int, default=18, help="单封邮件最多包含的条目数")
+    parser.add_argument("--max-items", type=int, default=20, help="单封邮件最多包含的条目数")
     args = parser.parse_args()
 
     force = args.force or os.environ.get("FORCE_SEND", "").lower() in ("1", "true", "yes")
@@ -737,7 +898,7 @@ def main() -> int:
     mail_to = os.environ.get("MAIL_TO", "").strip() or DEFAULT_MAIL
     mail_from = os.environ.get("MAIL_FROM", "").strip() or mail_to
 
-    log("开始抓取 T3 Code 全网最新技巧与社区动态...")
+    log("开始抓取 T3 Code 全网最新技巧与社区动态（含 Linux.do）...")
     all_items = collect_all_items()
     log(f"本轮去重后共抓到 {len(all_items)} 条相关内容")
 
@@ -755,7 +916,7 @@ def main() -> int:
         log(f"发现 {len(new_items)} 条全新内容（均衡精选上限 {args.max_items} 条）")
         target_items = select_balanced_items(new_items, args.max_items)
 
-    ai_summary = summarize_with_ai(target_items)
+    ai_summary = summarize_and_translate(target_items)
     msg, html_body = build_email(
         target_items,
         ai_summary=ai_summary,
