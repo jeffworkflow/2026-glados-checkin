@@ -1,0 +1,73 @@
+name: T3 Code 每日社区技巧早报
+
+on:
+  schedule:
+    # 北京时间每天早上 9:00 (UTC 01:00)
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+    inputs:
+      force_send:
+        description: '强制发送一封最新早报（即使今天没有全新条目）'
+        required: false
+        type: boolean
+        default: true
+      dry_run:
+        description: '仅演练不发邮件、不改去重记录'
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - 't3code_digest/digest.py'
+      - '.github/workflows/t3code-digest.yml'
+
+permissions:
+  contents: write
+  models: read
+
+concurrency:
+  group: t3code-digest
+  cancel-in-progress: false
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run T3 Code Digest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          MAIL_TO: ${{ vars.MAIL_TO }}
+          MAIL_FROM: ${{ vars.MAIL_FROM }}
+          SMTP_HOST: ${{ vars.SMTP_HOST }}
+          SMTP_PORT: ${{ vars.SMTP_PORT }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          FORCE_SEND: ${{ inputs.force_send || 'false' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: python t3code_digest/digest.py
+
+      - name: Save Deduplication State
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          if [ -n "$(git status --porcelain t3code_digest/state/seen.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add t3code_digest/state/seen.json
+            git commit -m "chore: update t3code digest seen state [skip ci]"
+            git pull --rebase origin main
+            git push
+          else
+            echo "No state changes to commit."
+          fi
